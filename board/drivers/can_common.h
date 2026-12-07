@@ -74,9 +74,8 @@ bool can_push(can_ring *q, const CANPacket_t *elem) {
     ret = true;
   }
   EXIT_CRITICAL();
-  if (!ret) {
-    print("can_push failed!\n");
-  }
+  // Callers count each overflow in pandaState. Printing from this hot path
+  // can fill the debug ring faster than pandad can drain it over SPI.
   return ret;
 }
 
