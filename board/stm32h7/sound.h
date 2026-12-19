@@ -77,6 +77,15 @@ static void BDMA_Channel0_IRQ_Handler(void) {
   uint8_t rx_buf_idx = (((BDMA_Channel0->CCR & BDMA_CCR_CT) >> BDMA_CCR_CT_Pos) == 1U) ? 0U : 1U;
   playback_buf = 1U - playback_buf;
 
+  // Use the idle buffer if the DAC has more than a quarter of our target left.
+  // Keep the short wait near a swap to avoid overwriting the next buffer.
+  const uint32_t dac_cr = DMA1_Stream1->CR;
+  const uint32_t dac_buf = (dac_cr & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
+  const uint32_t remaining = DMA1_Stream1->NDTR;
+  if (((dac_cr & DMA_SxCR_EN) != 0U) && (dac_buf == playback_buf) && (remaining > (SOUND_TX_BUF_SIZE / 4U))) {
+    playback_buf = 1U - playback_buf;
+  }
+
   // wait until we're done playing the current buf
   for (uint32_t timeout_counter = 100000U; timeout_counter > 0U; timeout_counter--){
     uint8_t playing_buf = (DMA1_Stream1->CR & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
