@@ -3,6 +3,7 @@
 
 #define SOUND_RX_BUF_SIZE 1000U
 #define SOUND_TX_BUF_SIZE (SOUND_RX_BUF_SIZE/2U)
+#define SOUND_COPY_GUARD 12U  // 250 us at 48 kHz
 #define MIC_RX_BUF_SIZE 512U
 #define MIC_TX_BUF_SIZE (MIC_RX_BUF_SIZE * 2U)
 __attribute__((section(".sram4"))) static uint16_t sound_rx_buf[2][SOUND_RX_BUF_SIZE];
@@ -18,13 +19,26 @@ static uint8_t mic_idle_count;
 static uint8_t mic_buffer_count;
 uint16_t sound_output_level;
 
+// Both audio IRQs run at the same priority. A DAC completion frees one
+// buffer, and an input completion supplies one block, in either order.
+static uint16_t sound_pending_buf[SOUND_TX_BUF_SIZE];
+static bool sound_block_ready;
+static bool sound_slot_ready;
+
+static void sound_reset_playback(void) {
+  sound_idle_count = 0U;
+  sound_block_ready = false;
+  sound_slot_ready = false;
+  sound_output_level = 0U;
+}
+
 void sound_tick(void) {
   if (sound_idle_count > 0U) {
     sound_idle_count--;
     if (sound_idle_count == 0U) {
       current_board->set_amp_enabled(false);
       register_clear_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
-      sound_output_level = 0U;
+      sound_reset_playback();
     }
   }
 
@@ -41,7 +55,7 @@ void sound_tick(void) {
 
 // Recording processing
 static void DMA1_Stream0_IRQ_Handler(void) {
-  DMA1->LIFCR |= 0x7DU; // clear flags
+  DMA1->LIFCR = 0x3DU; // Clear only stream 0 flags.
 
   // Keep capture completion halfway through an output buffer, away from its swap.
   // Adjust only the microphone clock; PCM samples and DFSDM gain are unchanged.
@@ -68,31 +82,34 @@ static void DMA1_Stream0_IRQ_Handler(void) {
   }
 }
 
-// Playback processing
-static void BDMA_Channel0_IRQ_Handler(void) {
-  static uint8_t playback_buf = 0U;
-
-  BDMA->IFCR |= BDMA_IFCR_CGIF0; // clear flag
-
-  uint8_t rx_buf_idx = (((BDMA_Channel0->CCR & BDMA_CCR_CT) >> BDMA_CCR_CT_Pos) == 1U) ? 0U : 1U;
-  playback_buf = 1U - playback_buf;
-
-  // Use the idle buffer if the DAC has more than a quarter of our target left.
-  // Keep the short wait near a swap to avoid overwriting the next buffer.
-  const uint32_t dac_cr = DMA1_Stream1->CR;
-  const uint32_t dac_buf = (dac_cr & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
-  const uint32_t remaining = DMA1_Stream1->NDTR;
-  if (((dac_cr & DMA_SxCR_EN) != 0U) && (dac_buf == playback_buf) && (remaining > (SOUND_TX_BUF_SIZE / 4U))) {
-    playback_buf = 1U - playback_buf;
-  }
-
-  // wait until we're done playing the current buf
-  for (uint32_t timeout_counter = 100000U; timeout_counter > 0U; timeout_counter--){
-    uint8_t playing_buf = (DMA1_Stream1->CR & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
-    if ((playing_buf != playback_buf) || ((DMA1_Stream1->CR & DMA_SxCR_EN) == 0U)) {
-      break;
+static void sound_submit_pending(void) {
+  if (sound_block_ready && sound_slot_ready) {
+    const uint32_t cr = DMA1_Stream1->CR;
+    // A swap during the snapshot leaves TCIF1 set. Let the completion
+    // handler select the new idle side instead of racing the DAC.
+    if (((cr & (DMA_SxCR_EN | DMA_SxCR_DBM)) == (DMA_SxCR_EN | DMA_SxCR_DBM)) &&
+        (DMA1_Stream1->NDTR > SOUND_COPY_GUARD) && ((DMA1->LISR & DMA_LISR_TCIF1) == 0U)) {
+      const uint32_t idle = ((cr & DMA_SxCR_CT) == 0U) ? 1U : 0U;
+      (void)memcpy(sound_tx_buf[idle], sound_pending_buf, sizeof(sound_pending_buf));
+      sound_block_ready = false;
+      sound_slot_ready = false;
     }
   }
+}
+
+static void DMA1_Stream1_IRQ_Handler(void) {
+  if ((DMA1->LISR & DMA_LISR_TCIF1) != 0U) {
+    DMA1->LIFCR = DMA_LIFCR_CTCIF1;
+    if (sound_idle_count > 0U) {
+      sound_slot_ready = true;
+      sound_submit_pending();
+    }
+  }
+}
+
+// Playback processing
+static void sound_process_input(void) {
+  const uint8_t rx_buf_idx = ((BDMA_Channel0->CCR & BDMA_CCR_CT) != 0U) ? 0U : 1U;
 
   // process samples (shift to 12b and bias to be unsigned)
   bool sound_playing = false;
@@ -101,7 +118,7 @@ static void BDMA_Channel0_IRQ_Handler(void) {
   for (uint16_t i=0U; i < SOUND_RX_BUF_SIZE; i += 2U) {
     // since we are playing mono and receiving stereo, we take every other sample
     uint16_t sample = ((sound_rx_buf[rx_buf_idx][i] + (1UL << 14)) >> 3) & 0xFFFU;
-    sound_tx_buf[playback_buf][i/2U] = sample;
+    sound_pending_buf[i/2U] = sample;
     if (sound_rx_buf[rx_buf_idx][i] > 0U) {
       sound_playing = true;
     }
@@ -121,19 +138,26 @@ static void BDMA_Channel0_IRQ_Handler(void) {
   }
   sound_output_level -= (sound_output_level >> 6U);
 
-  // manage amp state
-  if (sound_playing) {
-    if (sound_idle_count == 0U) {
-      current_board->set_amp_enabled(true);
-
-      // empty the other buf and start playing that
-      for (uint16_t i=0U; i < SOUND_TX_BUF_SIZE; i++) {
-        sound_tx_buf[1U - playback_buf][i] = (1UL << 11);
-      }
-      register_clear_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
-      DMA1_Stream1->CR = (DMA1_Stream1->CR & ~DMA_SxCR_CT_Msk) | ((1UL - playback_buf) << DMA_SxCR_CT_Pos);
-      register_set_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
+  // Never spin in this interrupt. CAN and SPI need to run while the DAC
+  // finishes its block. Include silence while the amplifier is still on.
+  if (sound_idle_count > 0U) {
+    sound_block_ready = true;
+    sound_submit_pending();
+  } else if (sound_playing) {
+    current_board->set_amp_enabled(true);
+    register_clear_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
+    sound_block_ready = false;
+    sound_slot_ready = false;
+    for (uint16_t i = 0U; i < SOUND_TX_BUF_SIZE; i++) {
+      sound_tx_buf[0][i] = (1UL << 11);
     }
+    (void)memcpy(sound_tx_buf[1], sound_pending_buf, sizeof(sound_pending_buf));
+    DMA1->LIFCR = DMA_LIFCR_CTCIF1;
+    DMA1_Stream1->CR &= ~DMA_SxCR_CT;
+    DMA1_Stream1->NDTR = SOUND_TX_BUF_SIZE;
+    register_set_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
+  }
+  if (sound_playing) {
     sound_idle_count = SOUND_IDLE_TIMEOUT;
   }
 
@@ -147,6 +171,16 @@ static void BDMA_Channel0_IRQ_Handler(void) {
     }
   }
   mic_idle_count = SOUND_IDLE_TIMEOUT;
+}
+
+static void BDMA_Channel0_IRQ_Handler(void) {
+  const bool complete = (BDMA->ISR & BDMA_ISR_TCIF0) != 0U;
+  BDMA->IFCR = BDMA_IFCR_CGIF0;
+  // A pending input interrupt must not restart playback after a siren
+  // or power transition has taken ownership of the DAC.
+  if (complete && ((BDMA_Channel0->CCR & BDMA_CCR_EN) != 0U)) {
+    sound_process_input();
+  }
 }
 
 void sound_init_dac(void) {
@@ -166,7 +200,8 @@ void sound_init_dac(void) {
   register_set(&DMA1_Stream1->M1AR, (uint32_t) sound_tx_buf[1], 0xFFFFFFFFU);
   register_set(&DMA1_Stream1->FCR, 0U, 0x00000083U);
   DMA1_Stream1->NDTR = SOUND_TX_BUF_SIZE;
-  DMA1_Stream1->CR = DMA_SxCR_DBM | (0x3UL << DMA_SxCR_PL_Pos) | (0x1UL << DMA_SxCR_MSIZE_Pos) | (0x1UL << DMA_SxCR_PSIZE_Pos) | DMA_SxCR_MINC | (1U << DMA_SxCR_DIR_Pos);
+  DMA1_Stream1->CR = DMA_SxCR_DBM | DMA_SxCR_TCIE | (0x3UL << DMA_SxCR_PL_Pos) | (0x1UL << DMA_SxCR_MSIZE_Pos) |
+                     (0x1UL << DMA_SxCR_PSIZE_Pos) | DMA_SxCR_MINC | (1U << DMA_SxCR_DIR_Pos);
 }
 
 static void sound_stop_dac(void) {
@@ -176,6 +211,7 @@ static void sound_stop_dac(void) {
   register_clear_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
   while ((DMA1_Stream1->CR & DMA_SxCR_EN) != 0U) {}
   DMA1->LIFCR = (0x3FU << 6);
+  sound_reset_playback();
 
   register_clear_bits(&DAC1->CR, DAC_CR_EN1 | DAC_CR_EN2);
   while ((DAC1->CR & (DAC_CR_EN1 | DAC_CR_EN2)) != 0U) {}
@@ -184,6 +220,7 @@ static void sound_stop_dac(void) {
 void sound_init(void) {
   REGISTER_INTERRUPT(BDMA_Channel0_IRQn, BDMA_Channel0_IRQ_Handler, 128U, FAULT_INTERRUPT_RATE_SOUND_DMA)
   REGISTER_INTERRUPT(DMA1_Stream0_IRQn, DMA1_Stream0_IRQ_Handler, 128U, FAULT_INTERRUPT_RATE_SOUND_DMA)
+  REGISTER_INTERRUPT(DMA1_Stream1_IRQn, DMA1_Stream1_IRQ_Handler, 128U, FAULT_INTERRUPT_RATE_SOUND_DMA)
 
   // Init DAC and its DMA
   sound_init_dac();
@@ -245,7 +282,7 @@ void sound_init(void) {
   register_set(&DMA1_Stream0->CR, DMA_SxCR_DBM | (0x2UL << DMA_SxCR_MSIZE_Pos) | (0x2UL << DMA_SxCR_PSIZE_Pos) | DMA_SxCR_MINC | DMA_SxCR_CIRC | DMA_SxCR_TCIE, 0x01F7FFFFU);
   register_set(&DMAMUX1_Channel0->CCR, 101U, DMAMUX_CxCR_DMAREQ_ID_Msk); // DFSDM1_DMA0
   register_set_bits(&DMA1_Stream0->CR, DMA_SxCR_EN);
-  DMA1->LIFCR |= 0x7DU; // clear flags
+  DMA1->LIFCR = 0x3DU; // Clear only stream 0 flags.
 
   // DMA (memory -> SAI4)
   register_set(&BDMA_Channel1->CPAR, (uint32_t) &(SAI4_Block_A->DR), 0xFFFFFFFFU);
@@ -261,6 +298,7 @@ void sound_init(void) {
   register_set_bits(&SAI4_Block_B->CR1, SAI_xCR1_SAIEN);
   nvic_enable(BDMA_Channel0_IRQn);
   nvic_enable(DMA1_Stream0_IRQn);
+  nvic_enable(DMA1_Stream1_IRQn);
 }
 
 #endif  // BOARD_STM32H7_SOUND_H
