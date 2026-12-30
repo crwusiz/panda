@@ -158,19 +158,29 @@ bool can_check_checksum(CANPacket_t *packet) {
   return (calculate_checksum((uint8_t *) packet, CANPACKET_HEAD_SIZE + GET_LEN(packet)) == 0U);
 }
 
+static void can_enqueue(const CANPacket_t *packet, uint8_t bus_number) {
+  if (bus_number < PANDA_CAN_CNT) {
+    tx_buffer_overflow += can_push(can_queues[bus_number], packet) ? 0U : 1U;
+    process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
+  }
+}
+
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
+  bool deferred = false;
   if (!tx_allowed) {
     mpu_safety_open();
-    tx_allowed = safety_tx_hook(to_push) != 0;
+    // Deferred requests do not pass through process_can's normal checksum check.
+    if ((safety_setup.deferred_addr != 0U) && (to_push->addr == safety_setup.deferred_addr)) {
+      deferred = safety_tx_defer_hook(to_push, (bus_number == to_push->bus) && can_check_checksum(to_push));
+    }
+    tx_allowed = !deferred && safety_tx_hook(to_push);
     mpu_safety_close();
   }
-  if (tx_allowed) {
-    if (bus_number < PANDA_CAN_CNT) {
-      // add CAN packet to send queue
-      tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
-      process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
-    }
+  if (deferred) {
+    // Consumed locally. Only a checked RX response can produce a TX echo.
+  } else if (tx_allowed) {
+    can_enqueue(to_push, bus_number);
   } else {
     safety_tx_blocked += 1U;
     to_push->returned = 0U;

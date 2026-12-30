@@ -47,6 +47,31 @@ class TestPandaComms(unittest.TestCase):
 
       assert unpackage_can_msg(can_pkt_rx) == message
 
+  def test_spas_sync_requests_stay_local(self):
+    # EV, Camera SCC, LKA/angle, longitudinal and synchronized indicators.
+    flags = 8192 | 1024 | 128 | 16 | 8 | 4 | 1
+    self.assertEqual(lpp.set_safety_hooks(CarParams.SafetyModel.hyundaiCanfd, flags), 0)
+    pkt = libpanda_py.CANPacket()
+    while lpp.can_pop(lpp.rx_q, pkt):
+      pass
+    intent = bytes.fromhex("b03f090000000000000000000000000080000000000000000000000000000000")
+    buf = bytes(pack_can_buffer([(0x16A, intent, 0)])[0])
+    for cut in (1, 6, len(buf) - 1):
+      lpp.comms_can_write(buf[:cut], cut)
+      lpp.comms_can_write(buf[cut:], len(buf) - cut)
+      self.assertFalse(lpp.can_pop(TX_QUEUES[0], pkt))
+      self.assertFalse(lpp.can_pop(lpp.rx_q, pkt))
+
+    # A bad transport checksum, a bad vehicle CRC or the wrong bus is a rejection.
+    for bad in (buf[:5] + bytes([buf[5] ^ 1]) + buf[6:],
+                bytes(pack_can_buffer([(0x16A, bytes(32), 0)])[0]),
+                bytes(pack_can_buffer([(0x16A, intent, 1)])[0])):
+      lpp.comms_can_write(bad, len(bad))
+      self.assertTrue(lpp.can_pop(lpp.rx_q, pkt))
+      self.assertTrue(pkt.rejected and not pkt.returned)
+      for queue in TX_QUEUES:
+        self.assertFalse(lpp.can_pop(queue, pkt))
+
   def test_comms_reset_rx(self):
     # store some test messages in the queue
     test_msg = (0x100, b"test", 0)

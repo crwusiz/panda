@@ -196,10 +196,14 @@ static void can_rx(uint8_t can_number) {
     }
     can_set_checksum(&to_push);
 
-    // forwarding
+    // The safety layer checks both copies of any generated response, including
+    // its final TX whitelist and payload. Never forward the host intent.
+    CANPacket_t response;
+    bool send_response = false;
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
-    safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+    safety_rx_invalid += safety_rx_hook_with_response(&to_push, &response, &send_response) ? 0U : 1U;
+    const uint32_t rx_at = safety_ts;
     mpu_safety_close();
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
@@ -221,7 +225,25 @@ static void can_rx(uint8_t can_number) {
     ignition_can_hook(&to_push);
 
     led_set(LED_BLUE, true);
-    rx_buffer_overflow += can_push(&can_rx_q, &to_push) ? 0U : 1U;
+    const bool rx_queued = can_push(&can_rx_q, &to_push);
+    rx_buffer_overflow += rx_queued ? 0U : 1U;
+
+    // Queue the received packet before the TX echo. Drop a response if it
+    // would sit behind other traffic or we could not report the result.
+    if (send_response && rx_queued && (response.bus == bus_number) && (bus_number < PANDA_CAN_CNT)) {
+      ENTER_CRITICAL();
+      const can_ring *queue = can_queues[bus_number];
+      const uint32_t errors = FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_EW | FDCAN_IR_RF0L;
+      if (!can_silent && !can_loopback && (CAN_NUM_FROM_BUS_NUM(bus_number) == can_number) &&
+          !can_health[can_number].bus_off && !can_health[can_number].error_warning && !can_health[can_number].error_passive &&
+          (((ir_reg | FDCANx->IR) & errors) == 0U) && ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) == 1U) &&
+          ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) && (queue->r_ptr == queue->w_ptr) &&
+          (can_slots_empty(&can_rx_q) > 0U) && (safety_get_ts_elapsed(microsecond_timer_get(), rx_at) < 1000U)) {
+        can_set_checksum(&response);
+        can_enqueue(&response, bus_number);
+      }
+      EXIT_CRITICAL();
+    }
 
     // Enable CAN FD and BRS if CAN FD message was received
     if (!(bus_config[can_number].canfd_enabled) && (canfd_frame)) {
